@@ -17,6 +17,81 @@ import streamlit as st
 BLUE = '#134395'
 Z_SCORES = {'90%': 1.282, '95%': 1.645, '97.5%': 1.960, '99%': 2.326}
 ROLES = ['Mixed', 'Customer-serving', 'Distribution', 'Filling/source']
+# Messer Canada SAP plant/branch number to display name.
+BRANCH_NAMES = {
+    '2223': 'Kingston',
+    '2344': 'Barrie',
+    '2233': 'Whitby',
+    '2343': 'Bracebridge',
+    '2231': 'Belleville',
+    '2332': 'Brampton',
+    '2330': 'Etobicoke',
+    '2345': 'Concord',
+    '2243': 'Sudbury',
+    '2323': 'Chatham',
+    '2304': 'Cambridge',
+    '2321': 'Sarnia',
+    '2335': 'Stoney Creek',
+    '2327': 'Stratford',
+    '2324': 'London',
+    '2336': 'St. Catharines',
+    '2322': 'Windsor',
+    '2220': 'Brockville',
+    '2221': 'Cornwall',
+    '2210': 'Ottawa',
+    '2241': 'Pembroke',
+    '2143': 'Sorel',
+    '2123': 'St Hubert',
+    '2118': 'St Jean-Sur Richelieu',
+    '2130': 'Joliette',
+    '2251': 'Matagami',
+    '2110': 'St-Leonard (Branch & Mtl Offices)',
+    '2250': 'Rouyn',
+    '2117': 'Sherbrooke',
+    '2111': 'St Laurent',
+    '2502': 'Terrebonne',
+    '2253': 'Timmins',
+    '2252': "Val D'or",
+    '2150': 'Bathurst',
+    '2140': 'Beauce',
+    '2104': 'Chicoutimi',
+    '2120': 'Drummondville',
+    '2151': 'Halifax',
+    '2153': 'Hartland',
+    '2146': 'Levis',
+    '2152': 'Moncton',
+    '2141': 'Quebec City',
+    '2142': 'Riviere du Loup',
+    '2113': 'Sept-Iles',
+    '2133': 'Trois Rivieres',
+    '2420': 'Calgary',
+    '2418': 'Red Deer',
+    '2425': 'Lethbridge',
+    '2423': 'Winnipeg',
+    '2414': 'Saskatoon',
+    '2413': 'Lloydminster',
+    '2412': 'Fort McMurray',
+    '2421': 'Regina',
+    '2410': 'Nisku',
+    '2430': 'Langley',
+    '2440': 'Nanaimo',
+    '2442': 'Victoria',
+    '2435': 'Fort St John',
+    '2417': 'Grande Prairie',
+    '1372': 'Aurora (refrigerants)',
+    '1373': 'Brampton',
+    '1480': 'Calgary',
+    '1473': 'Edmonton Spec Gas',
+    '1471': 'Langley',
+    '1173': 'Moncton',
+    '1170': 'Montreal',
+    '1171': 'Quebec City',
+    '1172': 'Rouyn',
+    '1175': 'St-Jean (Cyl Mtnce Plant)',
+    '1371': 'Whitby Spec Gas',
+    '1472': 'Winnipeg',
+}
+
 DEMAND_BY_ROLE = {
     'Mixed': ['Customer', 'STO'],
     'Customer-serving': ['Customer'],
@@ -36,18 +111,11 @@ st.caption('Plant-level A-product analysis | SAP MARC + MB51 | Preliminary decis
 def material_key(value):
     if pd.isna(value):
         return ''
-
     text = str(value).strip()
-
-    # Remove Excel numeric formatting
     if text.endswith('.0') and text[:-2].isdigit():
         text = text[:-2]
-
-    # Remove leading zeros from numeric material numbers
-    if text.isdigit():
-        text = text.lstrip('0') or '0'
-
-    return text
+    # SAP numeric material numbers may be padded in MARC but not MB51.
+    return (text.lstrip('0') or '0') if text.isdigit() else text
 
 
 @st.cache_data(show_spinner=False)
@@ -157,6 +225,7 @@ def calculate(marc, mb51, start, end, roles, z, min_weeks,
         current = float(r['Safety Stock'])
         rows.append({
             'Material': mat, 'Plant': plant,
+            'Branch Name': BRANCH_NAMES.get(plant, 'Unmapped'),
             'Description': descriptions.get((mat, plant), ''), 'Plant Role': role,
             'Demand Used': ' + '.join(signals), 'ABC': r['ABC'],
             'MRP Type': r['Typ'], 'MRP Controller': r['MRPCn'],
@@ -264,8 +333,10 @@ try:
     st.subheader('Plant demand roles')
     st.caption('Mixed includes 601 and 641 at that plant. Confirm each role with Supply Chain.')
     plants = sorted(set(marc['Plnt'].map(material_key)) - {''})
-    roles_df = pd.DataFrame({'Plant': plants, 'Role': ['Mixed'] * len(plants)})
-    edited = st.data_editor(roles_df, hide_index=True, disabled=['Plant'],
+    roles_df = pd.DataFrame({'Plant': plants,
+                             'Branch Name': [BRANCH_NAMES.get(p, 'Unmapped') for p in plants],
+                             'Role': ['Mixed'] * len(plants)})
+    edited = st.data_editor(roles_df, hide_index=True, disabled=['Plant', 'Branch Name'],
                             column_config={'Role': st.column_config.SelectboxColumn('Role', options=ROLES, required=True)},
                             use_container_width=True)
     roles = dict(zip(edited['Plant'], edited['Role']))
@@ -307,7 +378,7 @@ try:
     st.subheader('Material + plant drill-down')
     pairs = [(r['Material'], r['Plant']) for _, r in result.iterrows()]
     if pairs:
-        pair = st.selectbox('Material | Plant', pairs, format_func=lambda p: f'{p[0]} | {p[1]}')
+        pair = st.selectbox('Material | Plant', pairs, format_func=lambda p: f"{p[0]} | {p[1]} - {BRANCH_NAMES.get(p[1], 'Unmapped')}")
         st.bar_chart(charts[pair], height=290)
         st.dataframe(result.loc[(result['Material'] == pair[0]) & (result['Plant'] == pair[1])], hide_index=True)
     settings = {'Service': service, 'Months': months, 'Complete weeks': n_weeks,
