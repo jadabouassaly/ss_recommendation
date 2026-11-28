@@ -36,8 +36,18 @@ st.caption('Plant-level A-product analysis | SAP MARC + MB51 | Preliminary decis
 def material_key(value):
     if pd.isna(value):
         return ''
+
     text = str(value).strip()
-    return text[:-2] if text.endswith('.0') and text[:-2].isdigit() else text
+
+    # Remove Excel numeric formatting
+    if text.endswith('.0') and text[:-2].isdigit():
+        text = text[:-2]
+
+    # Remove leading zeros from numeric material numbers
+    if text.isdigit():
+        text = text.lstrip('0') or '0'
+
+    return text
 
 
 @st.cache_data(show_spinner=False)
