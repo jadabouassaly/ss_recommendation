@@ -58,11 +58,11 @@ def number(values):
 
 def calculate(marc, mb51, start, end, roles, z, min_weeks,
               min_active_weeks, lt_source, dos_floor, dos_days,
-              strategy_column, unit_column):
+              ):
     """Calculate by material + plant over complete Monday-Sunday weeks.
 
     The source contains ONLY 601/641, so gross issues are not reversal-adjusted.
-    All quantities must be verified as comparable base stock units.
+    Assumptions: all uploaded materials are MTS and quantities match MARC 1:1.
     """
     require_columns(marc, ['Material', 'Plnt', 'Safety Stock'], 'MARC')
     require_columns(mb51, ['Material', 'Plant', 'Movement Type', 'Posting Date', 'Quantity'], 'MB51')
@@ -103,10 +103,6 @@ def calculate(marc, mb51, start, end, roles, z, min_weeks,
         descriptions = (x.dropna(subset=['Material Description'])
                         .drop_duplicates(['Material', 'Plant'])
                         .set_index(['Material', 'Plant'])['Material Description'].to_dict())
-    observed_units = {}
-    if 'Unit of Entry' in x:
-        observed_units = (x.groupby(['Material', 'Plant'])['Unit of Entry']
-                          .agg(lambda s: sorted(set(s.dropna().astype(str).str.strip()) - {''})).to_dict())
 
     rows, charts = [], {}
     for _, r in m.iterrows():
@@ -127,17 +123,10 @@ def calculate(marc, mb51, start, end, roles, z, min_weeks,
         cv = sd / avg if avg > 0 else np.nan
         lt = (float(r['TRLT']) if r['TRLT'] > 0 else float(r['PDT'] + r['GRT'])) \
             if lt_source == 'TRLT with PDT+GRT fallback' else float(r['PDT'] + r['GRT'])
-        strategy = material_key(r.get(strategy_column, '')) if strategy_column else ''
-        classification = {'20': 'MTO', '40': 'MTS'}.get(strategy, 'Unclassified')
-        units = observed_units.get((mat, plant), [])
-        master_unit = material_key(r.get(unit_column, '')) if unit_column else ''
-        # Without verified MARC base UoM, never assume MB51 entry unit matches SAP stock unit.
-        unit_ok = bool(master_unit and len(units) == 1 and master_unit == units[0])
+        # User-confirmed assumptions for this A-product extract:
+        # all uploaded material/plant combinations are MTS and MB51 quantities
+        # correspond 1:1 to the safety-stock units maintained in MARC.
         flags = []
-        if classification != 'MTS':
-            flags.append('MTO excluded' if classification == 'MTO' else 'MTS not verified')
-        if not unit_ok:
-            flags.append('Units not verified or differ')
         if lt <= 0:
             flags.append('Missing lead time')
         if len(weeks) < min_weeks:
@@ -151,7 +140,7 @@ def calculate(marc, mb51, start, end, roles, z, min_weeks,
         stat = z * sd * np.sqrt(lt / 7) if lt > 0 else np.nan
         dos = avg / 7 * dos_days
         candidate = max(stat, dos) if dos_floor and pd.notna(stat) else stat
-        eligible = (classification == 'MTS' and unit_ok and lt > 0 and
+        eligible = (lt > 0 and
                     len(weeks) >= min_weeks and active >= min_active_weeks and
                     pd.notna(candidate))
         recommended = int(np.ceil(candidate)) if eligible else np.nan
@@ -162,8 +151,7 @@ def calculate(marc, mb51, start, end, roles, z, min_weeks,
             'Demand Used': ' + '.join(signals), 'ABC': r['ABC'],
             'MRP Type': r['Typ'], 'MRP Controller': r['MRPCn'],
             'ProcType': r['ProcType'], 'SPT': r['SPT'],
-            'Strategy Group': strategy, 'Planning': classification,
-            'MARC Unit': master_unit, 'MB51 Units': ', '.join(units),
+            'Planning': 'MTS (assumed)', 'Unit Conversion': '1:1 (assumed)',
             'Customer 601 Qty': round(float(streams['Customer'].sum()), 2),
             'STO 641 Qty': round(float(streams['STO'].sum()), 2),
             'Demand Used Qty': round(float(selected.sum()), 2),
@@ -222,8 +210,8 @@ def make_excel(df, settings):
         'Optional DoS floor = mean weekly demand / 7 * floor days.',
         'Lead time is treated as fixed; no lead-time variability modeled.',
         'Cycle service level is not equivalent to line-item fill rate.',
-        'Strategy Group 40 eligible; 20 excluded; missing strategy requires review.',
-        'Base stock unit must be confirmed; matching text alone does not prove conversion.',
+        'All uploaded materials are treated as MTS, per user-confirmed extract scope.',
+        'MB51 Quantity and MARC Safety Stock are treated as 1:1 stock units; no conversion.',
         'No-demand and intermittent-demand items require manual review.',
         'Plant roles and replenishment paths require Supply Chain validation.',
         'No inventory pooling or network optimization is included yet.',
@@ -262,13 +250,7 @@ try:
     mb51 = load_xlsx(mb51_file.getvalue())
     require_columns(marc, ['Material', 'Plnt', 'Safety Stock'], 'MARC')
     require_columns(mb51, ['Material', 'Plant', 'Movement Type', 'Posting Date', 'Quantity'], 'MB51')
-    st.subheader('Master-data mapping')
-    optional = ['(not available)'] + list(marc.columns)
-    strategy_col = st.selectbox('Strategy Group column (MARC-STRGR)', optional,
-                                index=optional.index('Strategy Group') if 'Strategy Group' in optional else 0)
-    unit_col = st.selectbox('MARC base unit column (not UoI unless confirmed)', optional,
-                            index=optional.index('Base Unit') if 'Base Unit' in optional else 0)
-    st.caption('Missing Strategy Group or base unit prevents automatic SS recommendations; demand analysis still runs.')
+    st.info('Scope assumptions: all uploaded A products are MTS; MB51 Quantity and MARC Safety Stock are equivalent 1:1 units.')
     st.subheader('Plant demand roles')
     st.caption('Mixed includes 601 and 641 at that plant. Confirm each role with Supply Chain.')
     plants = sorted(set(marc['Plnt'].map(material_key)) - {''})
@@ -294,8 +276,6 @@ try:
     result, charts, n_weeks, invalid_qty = calculate(
         marc, mb51, start, end, roles, Z_SCORES[service], min_weeks,
         min_active, lt_source, dos_floor, dos_days,
-        None if strategy_col == '(not available)' else strategy_col,
-        None if unit_col == '(not available)' else unit_col,
     )
     if invalid_qty:
         st.warning(f'{invalid_qty} MB51 rows had invalid quantities and were excluded.')
@@ -322,7 +302,9 @@ try:
         st.dataframe(result.loc[(result['Material'] == pair[0]) & (result['Plant'] == pair[1])], hide_index=True)
     settings = {'Service': service, 'Months': months, 'Complete weeks': n_weeks,
                 'Window start': start.date(), 'Window end': (end - pd.Timedelta(days=1)).date(),
-                'Lead time source': lt_source, 'DoS floor': dos_floor, 'DoS days': dos_days}
+                'Lead time source': lt_source, 'DoS floor': dos_floor, 'DoS days': dos_days,
+                'MTS classification': 'All uploaded materials assumed MTS',
+                'Unit conversion': '1:1 assumed'}
     st.download_button('Download formatted Excel', make_excel(result, settings),
                        file_name=f'SS_Recommendations_{datetime.now():%Y%m%d}.xlsx',
                        mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
