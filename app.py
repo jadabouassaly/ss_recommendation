@@ -99,6 +99,42 @@ DEMAND_BY_ROLE = {
     'Filling/source': ['Customer', 'STO'],
 }
 
+
+# Special procurement keys: descriptions supplied by the business.
+SPT_SOURCES = {
+    '1A': ('Montreal Compressed Plant', ''),
+    '1B': ('Quebec City Comp Plant', ''),
+    '1E': ('Toronto Compressed', ''),
+    '1F': ('Nisku Compressed Plant', ''),
+    '1G': ('Langley Compressed Plant', ''),
+    '1H': ('2919 National WH CA', '2919'),
+    '1K': ('Aurora Refrigerant Plant', ''),
+    '1M': ('Whitby Spec Gas Plant', '1371'),
+    '1N': ('Edmonton Spec Gas Plant', '1473'),
+    '1O': ('Whitby Spec Gas G&G', ''),
+    '1Q': ('Brampton Filling Plant', ''),
+    '1R': ('Lasalle Compressed Plant', ''),
+    '1S': ('Calgary Compressed Plant', ''),
+    '1T': ('Magog Compressed Plant', ''),
+    '1V': ('2103 Gantec CA', '2103'),
+    '1W': ('2125 ESQ CA', '2125'),
+    '1X': ('2350 Polysafe CA', '2350'),
+    '30': ('Subcontracting', ''),
+    '7A': ('2145 ESQ Quebec', '2145'),
+    '7H': ('2917 CA Eastern DC', '2917'),
+    'VC': ('Consignment', ''),
+}
+
+
+def spt_source(value, local_plant):
+    code = str(value).strip().upper() if pd.notna(value) else ""
+    if code in ("", "NONE", "NAN"):
+        return "Local filling", local_plant, BRANCH_NAMES.get(local_plant, "Unmapped")
+    if code in SPT_SOURCES:
+        name, source_plant = SPT_SOURCES[code]
+        return "Special procurement", source_plant, name
+    return "Unmapped SPT", "", "Unknown special procurement key"
+
 st.set_page_config(page_title='Safety Stock Recommendation Tool', page_icon='📦', layout='wide')
 st.markdown(f'<style>h1,h2,h3{{color:{BLUE}}}</style>', unsafe_allow_html=True)
 logo = Path(__file__).with_name('messer_logo.png')
@@ -205,6 +241,9 @@ def calculate(marc, mb51, start, end, roles, z, min_weeks,
         # all uploaded material/plant combinations are MTS and MB51 quantities
         # correspond 1:1 to the safety-stock units maintained in MARC.
         flags = []
+        source_type, source_plant, source_name = spt_source(r['SPT'], plant)
+        if source_type == 'Unmapped SPT':
+            flags.append('Unknown SPT: confirm sourcing')
         if lt <= 0:
             flags.append('Missing lead time')
         if len(weeks) < min_weeks:
@@ -230,6 +269,8 @@ def calculate(marc, mb51, start, end, roles, z, min_weeks,
             'Demand Used': ' + '.join(signals), 'ABC': r['ABC'],
             'MRP Type': r['Typ'], 'MRP Controller': r['MRPCn'],
             'ProcType': r['ProcType'], 'SPT': r['SPT'],
+            'Supply Type': source_type, 'Source Plant': source_plant,
+            'Source Name': source_name,
             'Planning': 'MTS (assumed)', 'Unit Conversion': '1:1 (assumed)',
             'Customer 601 Qty': round(float(streams['Customer'].sum()), 2),
             'STO 641 Qty': round(float(streams['STO'].sum()), 2),
@@ -292,6 +333,9 @@ def make_excel(df, settings):
         'All uploaded materials are treated as MTS, per user-confirmed extract scope.',
         'MB51 Quantity and MARC Safety Stock are treated as 1:1 stock units; no conversion.',
         'No-demand and intermittent-demand items require manual review.',
+        'Blank/None SPT is treated as local filling, as instructed by business.',
+        'SPT source labels are descriptive; source plant IDs are shown only when explicitly identified or confirmed.',
+        'Special procurement, subcontracting, and consignment are not automatically interpreted as local filling.',
         'Plant roles and replenishment paths require Supply Chain validation.',
         'No inventory pooling or network optimization is included yet.',
         'SAP changes require approval; recommendations are not automatically applied.',
