@@ -15,7 +15,7 @@ import streamlit as st
 st.set_page_config(page_title='Messer | Network Inventory Optimization', page_icon='📦', layout='wide')
 st.markdown('<style>h1,h2,h3{color:#134395}</style>', unsafe_allow_html=True)
 st.title('Network Inventory Optimization | Spec Gas')
-st.caption('V3 pilot: branch delivery-cycle targets + filling-plant demand pooling. Recommendations require Supply Chain review.')
+st.caption('V3.1 pilot: reconciled filling-plant outbound demand + downstream pooling. Recommendations require Supply Chain review.')
 Z={'90%':1.282,'95%':1.645,'97.5%':1.96,'99%':2.326}
 
 def norm(v):
@@ -141,6 +141,8 @@ try:
     b['Demand']=b['Quantity'].abs()
     sales=week_series(b[b['Movement Type']==601],['Material','Plant'],weeks)
     transfers=week_series(b[b['Movement Type']==641],['Material','Plant'],weeks)
+    # Filling-plant workload is observed at the filling plant, not reconstructed from branch 601.
+    # Weekly series are aligned to the same complete-week window as downstream consumption.
     edges=route_graph(r)
     marc=m.set_index(['Material','Plnt'])
     branch_rows=[];pool=defaultdict(lambda:pd.Series(0.,index=weeks));pool_members=defaultdict(set)
@@ -183,22 +185,45 @@ try:
     branch=pd.DataFrame(branch_rows)
     # Pool customer consumption by true filling origin, never count 641 transfers again.
     filling_rows=[]
-    for (mat,fill),series in pool.items():
-        mean=float(series.mean());sd=float(series.std(ddof=1));active=int((series>0).sum())
+    filling_keys=set(pool)
+    filling_keys.update((mat,plant) for mat,plant in m[['Material','Plnt']].itertuples(index=False,name=None) if str(plant).startswith('1'))
+    for (mat,fill) in sorted(filling_keys):
+        downstream=pool.get((mat,fill),pd.Series(0.,index=weeks))
+        local601=find_series(sales,(mat,fill),weeks)
+        local641=find_series(transfers,(mat,fill),weeks)
+        outbound=local601+local641
+        avg=float(outbound.mean());sd=float(outbound.std(ddof=1));active=int((outbound>0).sum())
+        downstream_avg=float(downstream.mean());downstream_sd=float(downstream.std(ddof=1))
         mr=marc.loc[(mat,fill)] if (mat,fill) in marc.index else None
         lt=float(mr['TRLT'] if mr['TRLT']>0 else mr['PDT']+mr['GRT']) if mr is not None else np.nan
         current=float(mr['Safety Stock']) if mr is not None else np.nan
-        ss=np.ceil(Z[service]*sd*np.sqrt(lt/7)) if pd.notna(lt) and lt>0 else np.nan
+        valid_lt=pd.notna(lt) and lt>0
+        outbound_ss=int(np.ceil(Z[service]*sd*np.sqrt(lt/7))) if valid_lt and len(weeks)>=min_weeks and active>=min_active else np.nan
+        downstream_ss=int(np.ceil(Z[service]*downstream_sd*np.sqrt(lt/7))) if valid_lt and len(weeks)>=min_weeks and (downstream>0).sum()>=min_active else np.nan
         notes=[]
-        if not pd.notna(lt) or lt<=0:notes.append('Production LT unavailable')
-        if active<min_active:notes.append('Intermittent demand')
-        if len(weeks)<min_weeks:notes.append('Short history')
-        notes.append('Customer 601 only; verify completeness of downstream branch scope')
-        filling_rows.append({'Material':mat,'Filling Plant':fill,'Branches in Pool':len(pool_members[(mat,fill)]),
-            'Downstream Customer Qty':round(float(series.sum()),1),'Avg Weekly Demand':round(mean,2),
-            'Std Dev Pooled Weekly':round(sd,2),'Active Weeks':active,'Production LT Days':lt,
-            'Modeled Pooled SS':ss,'Current MARC SS':current,'Status':'Scenario for review','Notes':'; '.join(notes)})
+        if not valid_lt:notes.append('Production lead time missing')
+        if active<min_active:notes.append('Low outbound demand frequency')
+        if len(weeks)<min_weeks:notes.append('Insufficient observation weeks')
+        if (local641.sum()>0 and downstream.sum()<local641.sum()):notes.append('Downstream attribution lower than outbound STO; investigate coverage, timing and batching')
+        if not pool_members.get((mat,fill)):notes.append('No downstream branches assigned in current sourcing scope')
+        filling_rows.append({'Material':mat,'Filling Plant':fill,
+            'Branches in Pool':len(pool_members.get((mat,fill),set())),
+            'Filling 601 Qty':round(float(local601.sum()),1),
+            'Filling 641 Qty':round(float(local641.sum()),1),
+            'Actual Outbound Qty (601+641)':round(float(outbound.sum()),1),
+            'Network-attributed Downstream 601':round(float(downstream.sum()),1),
+            'Outbound minus Attributed':round(float(outbound.sum()-downstream.sum()),1),
+            'Avg Weekly Outbound':round(avg,2),'Std Dev Weekly Outbound':round(sd,2),
+            'Avg Weekly Downstream 601':round(downstream_avg,2),
+            'Std Dev Weekly Downstream':round(downstream_sd,2),
+            'Active Outbound Weeks':active,'Production LT Days':lt,
+            'Operational SS (Outbound)':outbound_ss,
+            'Network SS Scenario (601)':downstream_ss,
+            'Current MARC SS':current,
+            'Status':'Review required: not an approved SAP recommendation',
+            'Notes':'; '.join(notes)})
     filling=pd.DataFrame(filling_rows)
+    st.caption('Filling-plant operational demand uses local 601 + 641; network-attributed 601 is a separate optimization scenario. Both use the identical weekly window.')
     st.subheader('Network coverage')
     a,b1,c,d=st.columns(4)
     a.metric('Branch material-plants',len(branch));b1.metric('Route mapped',int((branch['Route']!='').sum()))
@@ -210,7 +235,7 @@ try:
         st.caption('Delivery-cycle coverage is shown separately from safety stock and the order-up-to inventory-position target.')
         st.dataframe(branch,use_container_width=True,hide_index=True,height=530)
     with tab2:
-        st.caption('Pooled demand is based on customer GI 601 at branches mapped to the filling plant, avoiding duplicate STO 641 counting. Incomplete network coverage can understate filling-plant demand.')
+        st.caption('Operational demand = filling plant 601 + 641. Downstream 601 is a separate network scenario, not added to filling-plant outbound demand. Differences are not necessarily lost sales.')
         st.dataframe(filling,use_container_width=True,hide_index=True,height=530)
     with tab3:
         st.dataframe(branch[branch['Exceptions']!=''],use_container_width=True,hide_index=True,height=450)
@@ -220,8 +245,9 @@ try:
         'MB51 601 and 641 are gross outbound issues; reversals not included.',
         'Branch inventory position = mean daily customer demand * (max delivery gap + transit LT) + Z * weekly std dev * sqrt((max gap + transit LT)/7).',
         'Max delivery gap is a scheduled opportunity gap; not transit lead time or necessarily order review period.',
-        'Filling pooled demand sums synchronized branch customer 601 weekly demand by material and verified filling origin.',
-        'Filling pooled SS uses filling MARC TRLT, falling back to PDT+GRT; excludes upstream source constraints.',
+        'Filling operational demand = local 601 + 641; network-attributed 601 is a separate synchronized weekly series.',
+        'Outbound minus downstream is a reconciliation indicator, not an inventory loss or direct customer-demand gap.',
+        'Operational and network-scenario SS both use filling MARC TRLT, falling back to PDT+GRT. Shipment batching and supply constraints are not modeled separately.',
         'Partial network coverage, mixed customer/transfer roles, and unvalidated delivery cutoffs require review.',
         'Do not compare inventory-position targets directly with SAP MARC safety stock; these are different parameters.']
     st.download_button('Download V3 analysis Excel',excel_export({'Branch Inventory':branch,'Filling Plant':filling,'Branch Exceptions':branch[branch['Exceptions']!='']},notes),
