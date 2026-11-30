@@ -15,7 +15,7 @@ Z = {'90%': 1.282, '95%': 1.645, '97.5%': 1.960, '99%': 2.326}
 st.set_page_config(page_title='Messer | Network Inventory Optimization', page_icon='📦', layout='wide')
 st.markdown('<style>h1,h2,h3{color:#134395}</style>', unsafe_allow_html=True)
 st.title('Spec Gas Network Inventory Optimization')
-st.caption('Version 3.2 | Branch inventory and filling-plant demand reconciliation | Decision support only')
+st.caption('Version 3.3 | Branch inventory and filling-plant demand reconciliation | Decision support only')
 
 
 def key(v):
@@ -236,7 +236,71 @@ try:
     st.warning('Filling operational demand = local 601 + 641. Network-attributed downstream 601 is a separate scenario, not additional demand. MB51 reversals are excluded.')
     t1,t2,t3=st.tabs(['Branch Inventory','Filling Plant Inventory','Exceptions'])
     with t1: st.dataframe(branch,hide_index=True,use_container_width=True,height=540)
-    with t2: st.dataframe(filling,hide_index=True,use_container_width=True,height=540)
+    drilldown_df = pd.DataFrame()
+    weekly_drilldown_df = pd.DataFrame()
+    with t2:
+        st.dataframe(filling, hide_index=True, use_container_width=True, height=500)
+        st.divider()
+        st.subheader('Demand Reconciliation Drill-Down')
+        st.caption('Shows the exact downstream branches used for the selected filling plant and material. Zero-demand branches remain visible.')
+        materials = sorted(filling['Material'].dropna().unique())
+        selected_material = st.selectbox('Material', materials,
+            format_func=lambda v: f"{v} | {material_names.get(v, '')}", key='drill_material')
+        fill_choices = sorted(filling.loc[filling['Material'].eq(selected_material), 'Filling Plant'].dropna().unique())
+        selected_fill = st.selectbox('Filling plant', fill_choices,
+            format_func=lambda v: f"{v} | {filling_names.get(v, '')}", key='drill_fill')
+        matched = sourcing.loc[
+            sourcing['Material'].eq(selected_material)
+            & sourcing['Filling Plant'].eq(selected_fill)
+            & sourcing['Destination Plant'].str.startswith('2', na=False)
+        ].drop_duplicates(['Material', 'Destination Plant'])
+        details = []
+        weekly = []
+        for _, assignment in matched.iterrows():
+            plant = assignment['Destination Plant']
+            customer = demand_series(sales, selected_material, plant, weeks)
+            sto = demand_series(transfers, selected_material, plant, weeks)
+            details.append({'Material': selected_material,
+                'Material Name': material_names.get(selected_material, ''),
+                'Filling Plant': selected_fill,
+                'Filling Plant Name': filling_names.get(selected_fill, ''),
+                'Plant': plant, 'Branch Name': assignment.get('Destination Name', ''),
+                'Customer 601': float(customer.sum()), 'STO 641': float(sto.sum()),
+                'Active 601 Weeks': int((customer > 0).sum())})
+            weekly.extend({'Week': week, 'Plant': plant,
+                'Branch Name': assignment.get('Destination Name', ''),
+                'Customer 601': float(qty)} for week, qty in customer.items())
+        drilldown_df = pd.DataFrame(details, columns=[
+            'Material', 'Material Name', 'Filling Plant', 'Filling Plant Name',
+            'Plant', 'Branch Name', 'Customer 601', 'STO 641', 'Active 601 Weeks'])
+        weekly_drilldown_df = pd.DataFrame(weekly, columns=['Week', 'Plant', 'Branch Name', 'Customer 601'])
+        if not drilldown_df.empty:
+            drilldown_df = drilldown_df.sort_values('Customer 601', ascending=False)
+        st.dataframe(drilldown_df, hide_index=True, use_container_width=True, height=400)
+        calculated = float(drilldown_df['Customer 601'].sum())
+        modeled_row = filling.loc[filling['Material'].eq(selected_material)
+            & filling['Filling Plant'].eq(selected_fill)].iloc[0]
+        modeled = float(modeled_row['Network-attributed Downstream 601'])
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric('Branches supported', len(drilldown_df))
+        c2.metric('Calculated downstream 601', f'{calculated:,.0f}')
+        c3.metric('Modeled downstream 601', f'{modeled:,.0f}')
+        c4.metric('Reconciliation difference', f'{calculated - modeled:,.0f}')
+        if abs(calculated - modeled) < 0.01:
+            st.success('The branch-level customer 601 quantities reconcile to the modeled downstream total.')
+        else:
+            st.error('Downstream total does not reconcile. Check duplicate assignments and observation-window settings.')
+        st.caption('This reconciles the modeled downstream 601 calculation, not filling-plant 641 shipments. STO timing, intermediate inventory and incomplete scope can create differences.')
+        st.subheader('Weekly downstream customer demand')
+        if not weekly_drilldown_df.empty:
+            chart = weekly_drilldown_df.pivot_table(index='Week', columns='Branch Name',
+                values='Customer 601', aggfunc='sum', fill_value=0)
+            selected_branches = st.multiselect('Branches to display', list(chart.columns),
+                default=list(chart.columns[:min(5, len(chart.columns))]), key='drill_branches')
+            if selected_branches:
+                st.line_chart(chart[selected_branches], height=300)
+            st.caption('Choose branches to compare their weekly demand. The underlying weekly records are included in the Excel export.')
+
     with t3: st.dataframe(branch.loc[branch['Exceptions'].ne('')],hide_index=True,use_container_width=True,height=480)
     notes=[f'Generated: {datetime.now():%Y-%m-%d %H:%M}',f'Window: {start.date()} to {(end-pd.Timedelta(days=1)).date()}',
         f'Cycle service level: {service}','All uploaded materials assumed MTS; quantity conversion assumed 1:1.',
@@ -248,8 +312,10 @@ try:
         'Do not compare branch inventory-position targets directly with MARC safety stock.',
         'Results require Supply Chain review before any SAP master-data changes.']
     st.download_button('Download analysis Excel',export_workbook({'Branch Inventory':branch,'Filling Plant':filling,
-        'Branch Exceptions':branch.loc[branch['Exceptions'].ne('')]},notes),
-        file_name=f'SpecGas_Network_Inventory_V3_2_{datetime.now():%Y%m%d}.xlsx',
+        'Branch Exceptions':branch.loc[branch['Exceptions'].ne('')],
+        'Selected Branch Drilldown':drilldown_df,
+        'Selected Weekly Demand':weekly_drilldown_df},notes),
+        file_name=f'SpecGas_Network_Inventory_V3_3_{datetime.now():%Y%m%d}.xlsx',
         mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 except (ValueError,KeyError,TypeError,IndexError) as exc:
     st.error(f'Unable to analyze the extracts: {exc}')
