@@ -100,14 +100,19 @@ with st.sidebar:
 c1,c2=st.columns(2)
 with c1:mf=st.file_uploader('MARC extract (.xlsx)',type='xlsx')
 with c2:bf=st.file_uploader('MB51 extract: 601/641 (.xlsx)',type='xlsx')
-c3,c4=st.columns(2)
-with c3:sf=st.file_uploader('Validated A-Products Sourcing Master (.xlsx)',type='xlsx')
-with c4:rf=st.file_uploader('Revised Integrated Routing Master (.xlsx)',type='xlsx')
-if not all([mf,bf,sf,rf]):
-    st.info('Upload all four files to calculate branch and filling-plant views. No sample data is simulated.')
+network_file=st.file_uploader('Integrated Sourcing & Routing Master, revised (.xlsx)',type='xlsx')
+if not all([mf,bf,network_file]):
+    st.info('Upload MARC, MB51 and the revised integrated sourcing/routing workbook. No sample data is simulated.')
     st.stop()
 try:
-    m=load(mf.getvalue());b=load(bf.getvalue());s=load(sf.getvalue(),sheet='Sourcing Master');r=load(rf.getvalue(),sheet='Routing Legs')
+    m=load(mf.getvalue());b=load(bf.getvalue())
+    net=network_file.getvalue()
+    s=load(net,sheet='Integrated Master')
+    r=load(net,sheet='Routing Legs')
+    # The integrated master has one row per material + destination.
+    s=s.rename(columns={'Filling Plant':'Filling Plant',
+                        'Sourcing Plant':'Sourcing Plant',
+                        'Destination Plant':'Destination Plant'})
     for label,df,required in [('MARC',m,['Material','Plnt','Safety Stock']),('MB51',b,['Material','Plant','Posting Date','Movement Type','Quantity']),('Sourcing',s,['Material','Destination Plant','Sourcing Plant','Filling Plant']),('Routing',r,['Origin Plant','Destination Plant','Delivery Schedule'])]:
         missing=[c for c in required if c not in df.columns]
         if missing:raise ValueError(f'{label}: missing columns {missing}')
@@ -137,7 +142,6 @@ try:
     sales=week_series(b[b['Movement Type']==601],['Material','Plant'],weeks)
     transfers=week_series(b[b['Movement Type']==641],['Material','Plant'],weeks)
     edges=route_graph(r)
-    src=s.set_index(['Material','Destination Plant'])
     marc=m.set_index(['Material','Plnt'])
     branch_rows=[];pool=defaultdict(lambda:pd.Series(0.,index=weeks));pool_members=defaultdict(set)
     for _,row in s.iterrows():
